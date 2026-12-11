@@ -1,0 +1,182 @@
+"""Official-source adapters. No profile data enters this process."""
+
+import csv
+import io
+import json
+import os
+import re
+from datetime import date
+from pathlib import Path
+from xml.etree import ElementTree
+
+import requests
+from openpyxl import load_workbook
+
+PORTAL = "https://www.data.go.kr"
+SOURCES = {
+    "welfare": ("15083323", "한국사회보장정보원", "fileData"),
+    "scholar": ("15028252", "한국장학재단", "fileData"),
+    "suwon": ("15160263", "수원시", "fileData"),
+    "gov24": ("15113968", "행정안전부", "openapi"),
+    "youth": ("15143273", "한국고용정보원", "openapi"),
+}
+LICENSE = "이용허락범위 제한 없음"
+
+
+def source_url(source):
+    number, _, kind = SOURCES[source]
+    return f"{PORTAL}/data/{number}/{kind}.do"
+
+
+def request(url, *, data=None, params=None):
+    try:
+        response = requests.request(
+            "POST" if data else "GET", url, params=params, data=data, timeout=(12, 90)
+        )
+        response.raise_for_status()
+        return response
+    except requests.RequestException as exc:
+        # Some API URLs contain credentials. Keep them out of CI logs.
+        raise RuntimeError(
+            f"Official source request failed ({type(exc).__name__})"
+        ) from None
+
+
+def metadata(source):
+    page = request(source_url(source)).content.decode("utf-8")
+    match = re.search(
+        r'<script type="application/ld\+json">(.*?)</script>', page, re.DOTALL
+    )
+    meta = json.loads(match[1])
+    if meta["license"]["name"] != LICENSE or meta["identifier"] != SOURCES[source][0]:
+        raise ValueError(f"{source}: licence or identifier changed")
+    return page, meta
+
+
+def parse_file(content, fmt):
+    if fmt == "csv":
+        try:
+            text = content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = content.decode("cp949")
+        return list(csv.DictReader(io.StringIO(text)))
+    if fmt == "xlsx":
+        sheet = load_workbook(
+            io.BytesIO(content), read_only=True, data_only=True
+        ).active
+        rows = iter(sheet.values)
+        keys = next(rows)
+        return [dict(zip(keys, row)) for row in rows]
+    if fmt == "json":
+        parsed = json.loads(content)
+        return parsed if isinstance(parsed, list) else parsed["data"]
+    if fmt == "xml":
+        return [
+            {c.tag: c.text or "" for c in row}
+            for row in ElementTree.fromstring(content).findall(".//item")
+        ]
+    raise ValueError(f"Unsupported format {fmt}")
+
+
+def file_dataset(source, cache=None):
+    page, meta = metadata(source)
+    args = re.search(r"fn_fileDataDown\(([^)]*)\)", page)
+    number, detail, attachment, serial, _ = re.findall("'([^']*)'", args[1])
+    info = request(
+        PORTAL + "/tcs/dss/selectFileDataDownload.do",
+        data={
+            "publicDataDetailPk": detail,
+            "publicDataPk": number,
+            "atchFileId": attachment,
+            "fileDetailSn": serial,
+            "publicDataTyCode": "PR0051",
+        },
+    ).json()
+    if info["status"] is not True:
+        raise ValueError(f"{source}: download unavailable")
+    content = request(
+        PORTAL + "/cmm/cmm/fileDownload.do",
+        params={
+            "atchFileId": info["atchFileId"],
+            "fileDetailSn": info["fileDetailSn"],
+            "dataNm": meta["name"],
+        },
+    ).content
+    rows = parse_file(content, meta["encodingFormat"].lower())
+    count = re.search(r'전체 행</strong>\s*<div class="value">([\d,]+)', page)
+    if not count or len(rows) != int(count[1].replace(",", "")):
+        raise ValueError(f"{source}: incomplete file, received {len(rows)}")
+    stamp = date.fromisoformat(meta["alternateName"].split("_")[-1]).isoformat()
+    if cache:
+        Path(cache).mkdir(parents=True, exist_ok=True)
+        Path(cache, source + ".json").write_text(
+            json.dumps([stamp, rows], ensure_ascii=False)
+        )
+    return stamp, rows
+
+
+def api_pages(url, params, youth=False):
+    result = []
+    total = None
+    page = 1
+    while total is None or len(result) < total:
+        query = dict(
+            params,
+            **(
+                {"pageNum": page, "pageSize": 100}
+                if youth
+                else {"page": page, "perPage": 100}
+            ),
+        )
+        data = request(url, params=query).json()
+        if youth:
+            data = data["result"]
+            batch, size = data["youthPolicyList"], int(data["pagging"]["totCount"])
+        else:
+            batch, size = data["data"], int(data["totalCount"])
+        if (total is not None and total != size) or not batch:
+            raise ValueError("Incomplete or changing API page set")
+        total = size
+        result.extend(batch)
+        page += 1
+    if len(result) != total:
+        raise ValueError("API total mismatch")
+    return result
+
+
+def api_dataset(source):
+    _, meta = metadata(source)
+    if source == "youth":
+        rows = api_pages(
+            "https://www.youthcenter.go.kr/go/ythip/getPlcy",
+            {"apiKeyNm": os.environ["YOUTH_API_KEY"], "rtnType": "json", "pageType": 2},
+            True,
+        )
+        return meta["dateModified"], rows
+    params = {"serviceKey": os.environ["DATA_GO_KR_KEY"], "returnType": "JSON"}
+    pages = [
+        api_pages("https://api.odcloud.kr/api/gov24/v3/" + path, params)
+        for path in ("serviceList", "serviceDetail", "supportConditions")
+    ]
+
+    def index(rows):
+        mapped = {str(row["서비스ID"]): row for row in rows}
+        if len(mapped) != len(rows):
+            raise ValueError("Duplicate government service ID")
+        return mapped
+
+    base, details, conditions = map(index, pages)
+    if base.keys() != details.keys():
+        raise ValueError("Incomplete government service details")
+    rows = []
+    for k, summary in base.items():
+        parts = [summary, details[k], conditions.get(k, {})]
+        if all("신청기한" not in part for part in parts):
+            raise ValueError("Government API schedule schema changed")
+        combined = {**summary, **details[k], **parts[2]}
+        periods = {
+            str(part["신청기한"]).strip() for part in parts if part.get("신청기한")
+        }
+        combined["신청기한"] = periods.pop() if len(periods) == 1 else ""
+        rows.append(combined)
+    return meta["dateModified"], rows
