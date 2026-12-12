@@ -25,6 +25,20 @@ def point(value):
 
 
 def schedule(source, r, period, verified_day):
+    if source == "gov24" and "신청기한유형" in r:
+        mode = r["신청기한유형"]
+        continuous = re.sub(r"\s+", "", period) in ALWAYS
+        if mode not in ("상시신청", "직접입력", "기간설정") or continuous != (mode == "상시신청"):
+            return None
+        if continuous:
+            text = " ".join(r.get(k, "") for k in ("서비스명", "신청방법", "지원내용", "_eligibility"))
+            if re.search(
+                r"20\d{2}\s*(?:년|[.\-/]\s*\d)|(?:신청|접수|모집)\s*(?:기간|기한|마감|종료|일정)|"
+                r"(?:예산|인원|재원)\s*(?:이\s*)?(?:범위|한도|소진)|선착순|정원\s*충족|"
+                r"(?:신청|접수)\s*(?:절차\s*)?(?:불필요|없음)|별도(?:의)?\s*신청\s*(?:절차가\s*)?없",
+                text,
+            ):
+                return None
     wording = "\n".join(
         v for k, v in r.items() if k not in {"홈페이지 주소", "상세조회URL"}
     )
@@ -38,7 +52,15 @@ def schedule(source, r, period, verified_day):
         v
         for k, v in r.items()
         if k.endswith("상세내용")
-        or k in {"신청방법", "지원내용", "plcyAplyMthdCn", "plcySprtCn", "etcMttrCn"}
+        or k
+        in {
+            "신청방법",
+            "지원내용",
+            "_eligibility",
+            "plcyAplyMthdCn",
+            "plcySprtCn",
+            "etcMttrCn",
+        }
     )
     if re.search(
         r"(신청|모집|접수)\s*(기간|일정|기한|마감)\s*[:：]?\s*(?:20\d\d|\d+월|\d+시|별도|추후)",

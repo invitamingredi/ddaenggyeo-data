@@ -30,10 +30,14 @@ def source_url(source):
 
 def request(url, *, data=None, params=None):
     try:
+        authenticated = bool(params and ("serviceKey" in params or "apiKeyNm" in params))
         response = requests.request(
-            "POST" if data else "GET", url, params=params, data=data, timeout=(12, 90)
+            "POST" if data else "GET", url, params=params, data=data, timeout=(12, 90),
+            allow_redirects=not authenticated,
         )
         response.raise_for_status()
+        if authenticated and response.status_code != 200:
+            raise RuntimeError("Unexpected API response")
         return response
     except requests.RequestException as exc:
         # Some API URLs contain credentials. Keep them out of CI logs.
@@ -125,7 +129,7 @@ def api_pages(url, params, youth=False):
             **(
                 {"pageNum": page, "pageSize": 100}
                 if youth
-                else {"page": page, "perPage": 100}
+                else {"page": page, "perPage": 200}
             ),
         )
         data = request(url, params=query).json()
@@ -134,6 +138,8 @@ def api_pages(url, params, youth=False):
             batch, size = data["youthPolicyList"], int(data["pagging"]["totCount"])
         else:
             batch, size = data["data"], int(data["totalCount"])
+            if int(data.get("page", page)) != page or int(data.get("currentCount", len(batch))) != len(batch):
+                raise ValueError("API page mismatch")
         if (total is not None and total != size) or not batch:
             raise ValueError("Incomplete or changing API page set")
         total = size
@@ -153,7 +159,9 @@ def api_dataset(source):
             True,
         )
         return meta["dateModified"], rows
-    params = {"serviceKey": os.environ["DATA_GO_KR_KEY"], "returnType": "JSON"}
+    params = {"serviceKey": os.environ["DATA_GO_KR_KEY"].strip(), "returnType": "JSON"}
+    if not params["serviceKey"]:
+        raise ValueError("Missing government API credential")
     pages = [
         api_pages("https://api.odcloud.kr/api/gov24/v3/" + path, params)
         for path in ("serviceList", "serviceDetail", "supportConditions")
@@ -161,22 +169,49 @@ def api_dataset(source):
 
     def index(rows):
         mapped = {str(row["서비스ID"]): row for row in rows}
-        if len(mapped) != len(rows):
-            raise ValueError("Duplicate government service ID")
+        if len(mapped) != len(rows) or any(not row.get("서비스ID") for row in rows):
+            raise ValueError("Invalid or duplicate government service ID")
         return mapped
 
     base, details, conditions = map(index, pages)
-    if base.keys() != details.keys():
+    if base.keys() != details.keys() or base.keys() != conditions.keys():
         raise ValueError("Incomplete government service details")
     rows = []
     for k, summary in base.items():
         parts = [summary, details[k], conditions.get(k, {})]
-        if all("신청기한" not in part for part in parts):
+        if any("신청기한" not in part for part in parts[:2]):
             raise ValueError("Government API schedule schema changed")
-        combined = {**summary, **details[k], **parts[2]}
-        periods = {
-            str(part["신청기한"]).strip() for part in parts if part.get("신청기한")
+        combined = {
+            **summary,
+            **{
+                field: v
+                for field, v in details[k].items()
+                if v is not None and str(v).strip()
+            },
+            **{field: v for field, v in parts[2].items() if field.startswith("JA")},
         }
-        combined["신청기한"] = periods.pop() if len(periods) == 1 else ""
+        # A generic summary must never override a more restrictive detail.
+        combined["_types"] = sorted(
+            {str(part["지원유형"]).strip() for part in parts if part.get("지원유형")}
+        )
+        combined["_eligibility"] = "\n".join(
+            dict.fromkeys(
+                str(part[field])
+                for part in parts
+                for field in (
+                    "서비스명",
+                    "서비스목적요약",
+                    "서비스목적",
+                    "지원내용",
+                    "지원대상",
+                    "선정기준",
+                    "신청방법",
+                )
+                if part.get(field)
+            )
+        )
+        periods = {str(part["신청기한"] or "").strip() for part in parts[:2]}
+        types = {part.get("신청기한유형") for part in parts[:2]}
+        combined["신청기한"] = periods.pop() if len(periods) == len(types) == 1 else ""
         rows.append(combined)
-    return meta["dateModified"], rows
+    return meta["dateModified"][:10], rows

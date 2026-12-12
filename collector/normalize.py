@@ -286,11 +286,22 @@ def normalize(source, row, stamp, verified_day=None):
         if "신청기한" not in r:
             raise ValueError("Government API application-period field missing")
         criteria = field("지원대상", "선정기준")
-        url = link(field("온라인신청사이트URL")) or url
+        # Use the API's own service page. Do not forward arbitrary embedded links.
+        if not re.fullmatch(
+            r"https://plus\.gov\.kr/portal/benefitV2/benefitTotalSrvcList/"
+            r"benefitSrvcDtl\?svcSeq=\d+&bnefType=all&svcId=" + re.escape(raw_id),
+            url,
+        ) or not re.fullmatch("[A-Za-z0-9]{12}", raw_id):
+            url = ""
+        if field("소관기관유형") in ("광역시도", "시군구"):
+            region = agency
+        elif field("소관기관유형") == "교육청" and agency.endswith("교육청"):
+            region = agency.removesuffix("교육청")
+        contact = contact or field("전화문의")
         declared = field("지원유형")
         kind = declared if declared else ""
         for key, op in [("JA0110", "min"), ("JA0111", "max")]:
-            if r.get(key, "").isdigit():
+            if r.get(key, "").isdigit() and int(r[key]) != (0 if op == "min" else 120):
                 rules.append(
                     rule(
                         "age",
@@ -366,6 +377,8 @@ def normalize(source, row, stamp, verified_day=None):
         elif status and (status != "0057001" or re.sub(r"\s+", "", period) in ALWAYS):
             period = ""
     window = schedule(source, r, period, verified_day or stamp[:10])
+    if source == "gov24" and "_types" in row and not url:
+        window = None
     if "국가장학금" in title.replace(" ", "") and (
         not round_key(title) or not window or window["kind"] != "range"
     ):
@@ -404,7 +417,7 @@ def normalize(source, row, stamp, verified_day=None):
         if len(amounts) != 1 or re.search(r"~|∼|소득|예산|매출|초과|미만", body)
         else amounts[0].strip()
     )
-    return {
+    result = {
         "id": f"{source}:{raw_id}",
         "title": title,
         "agency": agency,
@@ -433,3 +446,12 @@ def normalize(source, row, stamp, verified_day=None):
         "rules": rules,
         "manual": needs,
     }
+    if source == "gov24":
+        # A figure buried in a description may be a fee or income ceiling.
+        result["amount"] = ""
+        result["gov24"] = {
+            "forms": row.get("_types", [declared] if declared else []),
+            "description": field("_eligibility") or field("지원내용"),
+            "detail": field("상세조회URL"),
+        }
+    return result

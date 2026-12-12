@@ -10,8 +10,9 @@ from urllib.parse import urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 
-def release_id(mobile, toss):
-    pair = json.dumps([mobile, toss], sort_keys=True, separators=(",", ":")).encode()
+def release_id(mobile, toss, expanded=None):
+    versions = [mobile, toss] if expanded is None else [mobile, toss, expanded]
+    pair = json.dumps(versions, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(pair).hexdigest()
 
 
@@ -34,9 +35,15 @@ def is_current(base, expected):
             json.loads(fetch(urljoin(base, path)))
             for path in ("manifest.json", "toss/manifest.json")
         ]
+        prefixes = ["", "toss/"]
+        if manifests[0].get("tossV4Version"):
+            prefixes.append("toss/v4/")
+            manifests.append(json.loads(fetch(urljoin(base, "toss/v4/manifest.json"))))
+            if manifests[2].get("version") != manifests[0]["tossV4Version"]:
+                return False
         if release_id(*manifests) != expected:
             return False
-        for prefix, manifest in zip(("", "toss/"), manifests):
+        for prefix, manifest in zip(prefixes, manifests):
             data = fetch(urljoin(base, prefix + manifest["file"]))
             if hashlib.sha256(data).hexdigest() != manifest["sha256"]:
                 return False

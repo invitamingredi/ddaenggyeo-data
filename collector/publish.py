@@ -1,18 +1,41 @@
 """Build in an isolated directory. Deploy step runs only after all checks pass."""
 
+import gzip
 import hashlib
 import html
 import json
 import os
 import subprocess
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 import requests
 
 from .build import build
 from .build_io import atomic
+from .seoul import collect as collect_seoul
 from .verify_release import is_current, release_id
+
+
+def check_export(directory, feeds, credentials):
+    allowed = {"privacy.html", "terms.html"}
+    for prefix, meta in feeds:
+        allowed.update((prefix + "manifest.json", prefix + meta["file"]))
+    files = list(directory.rglob("*"))
+    if any(p.is_symlink() for p in files) or {
+        p.relative_to(directory).as_posix() for p in files if p.is_file()
+    } != allowed:
+        raise ValueError("Unexpected files in publication")
+    forbidden = {
+        value.encode() for key in credentials if key
+        for value in (key, quote(key, safe=""))
+    }
+    for name in allowed:
+        data = (directory / name).read_bytes()
+        if name.endswith(".gz"):
+            data = gzip.decompress(data)
+        if any(secret in data for secret in forbidden):
+            raise ValueError("Credential in publication")
 
 
 def main():
@@ -38,7 +61,10 @@ def main():
         os.environ["CATALOG_SOURCES"].split(","),
         previous=previous or Path("mobile/assets/manifest.json"),
     )
-    # Both catalogues must be complete before Pages can replace the previous site.
+    # Keep credentials out of subprocesses and the Pages artifact.
+    credentials = [os.environ.pop(k, "") for k in
+                   ("DATA_GO_KR_KEY", "OPENAI_API_KEY", "YOUTH_API_KEY")]
+    # Keep the review build on its original feed and eligibility rules.
     subprocess.run(
         [
             "node",
@@ -46,11 +72,33 @@ def main():
             out / "manifest.json",
             out / manifest["file"],
             out / "toss",
+            "--legacy",
         ],
         check=True,
     )
     toss = json.loads((out / "toss/manifest.json").read_text())
     manifest["tossVersion"] = toss["version"]
+    expanded = None
+    if os.environ.get("TOSS_V4") == "1":
+        evidence = Path(".cache/seoul.json")
+        total = collect_seoul(evidence, old.get("seoulTotal", 0))
+        destination = out / "toss/v4"
+        subprocess.run(
+            [
+                "node",
+                "toss/tool/build-catalog.mjs",
+                out / "manifest.json",
+                out / manifest["file"],
+                destination,
+                evidence,
+            ],
+            check=True,
+        )
+        expanded = json.loads((destination / "manifest.json").read_text())
+        manifest["tossV4Version"] = expanded["version"]
+        manifest["seoulTotal"] = total
+    elif old.get("tossV4Version"):
+        raise ValueError("Cannot drop an existing v4 catalogue")
     docs = {}
     for key, title in [("privacy", "개인정보처리방침"), ("terms", "이용약관")]:
         content = html.escape(Path(f"mobile/assets/{key}.txt").read_text())
@@ -61,7 +109,11 @@ def main():
     docs_hash = hashlib.sha256("".join(docs.values()).encode()).hexdigest()
     manifest["documentsVersion"] = docs_hash
     atomic(out / "manifest.json", json.dumps(manifest).encode())
-    expected = release_id(manifest, toss)
+    feeds = [("", manifest), ("toss/", toss)]
+    if expanded:
+        feeds.append(("toss/v4/", expanded))
+    check_export(out, feeds, credentials)
+    expected = release_id(manifest, toss, expanded)
     # A matching version alone cannot prove that both downloadable files exist.
     changed = old != manifest or not is_current(base, expected)
     with open(os.environ["GITHUB_OUTPUT"], "a") as f:
