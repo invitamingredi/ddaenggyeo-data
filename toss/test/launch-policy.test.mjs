@@ -5,7 +5,14 @@ import { readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
-import { audience, launchKind, launchLink } from "../src/launch-policy.mjs";
+import {
+  audience,
+  legacyAudience,
+  launchKind,
+  launchLink,
+} from "../src/launch-policy.mjs";
+import { fromSeoul, freshUntil } from "../src/seoul.mjs";
+import { accepting } from "../src/schedule.mjs";
 import { buildTossCatalog } from "../tool/build-catalog.mjs";
 
 const fullGzip = new URL("../../mobile/assets/catalog.gz", import.meta.url);
@@ -14,6 +21,7 @@ const fullManifest = new URL(
   import.meta.url,
 );
 const full = JSON.parse(gunzipSync(readFileSync(fullGzip))).items;
+const seoul = new URL("./seoul.json", import.meta.url);
 const scholarship = full.find((b) => b.title === "SOS 장학금" && launchKind(b));
 const [id, entry] = Object.entries(reviewedWelfare).find(
   ([, v]) => v.title === "환경보건이용권",
@@ -131,4 +139,98 @@ test("국가장학금은 차수·공고번호·두 마감·출처가 일치하�
     },
   ])
     assert.equal(launchKind({ ...b, ...bad }), null);
+});
+
+test("확장판은 무료 접수 근거, 예약 주소와 두 마감 시각을 검사한다", () => {
+  const batch = JSON.parse(readFileSync(seoul));
+  const current = fromSeoul(batch);
+  const b = current.find((x) => x.title.includes("직업상담"));
+  assert.equal(launchKind(b), "무료 상담");
+  assert.equal(launchKind(b, legacyAudience), null);
+  for (const patch of [
+    { amount: "10만원" },
+    { body: "창업 융자와 교육" },
+    { title: "무료 교육 및 대출" },
+    { url: b.url + "&redirect=other" },
+    { kind: "지원 형태 미정" },
+    { reservation: { ...b.reservation, fee: "유료" } },
+    { reservation: { ...b.reservation, status: "예약마감" } },
+    { reservation: { ...b.reservation, until: "" } },
+    { period: "상시" },
+  ]) {
+    assert.equal(launchKind({ ...b, ...patch }), null);
+    assert.equal(launchLink({ ...b, ...patch }), "");
+  }
+  assert.ok(accepting(b, batch.checkedAt));
+  assert.ok(!accepting(b, freshUntil(b)));
+  const closesSoon = current.find((x) => x.schedule.closesAt < freshUntil(x));
+  assert.ok(accepting(closesSoon, closesSoon.schedule.closesAt - 1));
+  assert.ok(!accepting(closesSoon, closesSoon.schedule.closesAt));
+  const out = mkdtempSync(join(tmpdir(), "extended-"));
+  try {
+    const seed = buildTossCatalog(fullManifest, fullGzip, out, true, { seoul });
+    const remote = buildTossCatalog(fullManifest, fullGzip, out, false, {
+      seoul,
+    });
+    assert.deepEqual(seed, remote);
+    const prior = buildTossCatalog(fullManifest, fullGzip, out, false, {
+      legacy: true,
+    });
+    assert.equal(prior.audience, legacyAudience);
+    assert.equal(prior.sources.seoul, undefined);
+    assert.ok(
+      seed.sources.seoul > 0 && seed.sources.scholar > prior.sources.scholar,
+    );
+    const release = JSON.parse(
+      gunzipSync(readFileSync(join(out, remote.file))),
+    );
+    for (const item of release.items) {
+      assert.ok(accepting(item, batch.checkedAt));
+      assert.equal(launchKind(item), item.kind);
+      assert.equal(launchKind({ ...item, criteria: "학자금대출 연계" }), null);
+    }
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test("정부24는 단일 지원형태와 같은 서비스 ID의 공식 상세 링크가 필요하다", () => {
+  const detail = "https://www.gov.kr/portal/rcvfvrSvc/dtlEx/TEST00001";
+  const candidate = {
+    ...scholarship,
+    id: "gov24:TEST00001",
+    source: "gov24",
+    sourceName: "행정안전부",
+    sourceUrl: "https://www.data.go.kr/data/15113968/openapi.do",
+    title: "검증용",
+    agency: "검증용",
+    url: detail,
+    criteria: "검증용",
+    body: "물품 지급",
+    kind: "현물",
+    amount: "",
+    gov24: { forms: ["현물"], description: "물품 지급", detail },
+  };
+  assert.equal(launchKind(candidate), "현물");
+  assert.equal(launchLink(candidate), detail);
+  const current = {
+    ...candidate, id: "gov24:TEST00000001",
+    gov24: { ...candidate.gov24, detail: "https://plus.gov.kr/portal/benefitV2/benefitTotalSrvcList/benefitSrvcDtl?svcSeq=1&bnefType=all&svcId=TEST00000001" },
+  };
+  assert.equal(launchLink(current), current.gov24.detail);
+  assert.equal(launchKind({ ...current, id: "gov24:TEST00000002" }), null);
+  assert.equal(launchLink({ ...current, gov24: { ...current.gov24, detail: current.gov24.detail + "&redirect=x" } }), "");
+  assert.equal(launchKind(candidate, legacyAudience), null);
+  for (const change of [
+    { forms: [] },
+    { forms: ["현물", "융자"] },
+    { forms: ["현금"] },
+    { description: "물품 지급 및 대부" },
+    { detail: detail + "2" },
+    { detail: "https://example.invalid" },
+  ]) {
+    const item = { ...candidate, gov24: { ...candidate.gov24, ...change } };
+    assert.equal(launchKind(item), null);
+    assert.equal(launchLink(item), "");
+  }
 });
