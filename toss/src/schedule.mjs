@@ -1,3 +1,4 @@
+import { serviceSchedule, freshUntil } from "./seoul.mjs";
 export const schedulePolicy = "verified-applications-v1";
 const kstDay = (t) => new Date(t + 9 * 3600000).toISOString().slice(0, 10);
 export function validSchedule(b) {
@@ -11,6 +12,7 @@ export function validSchedule(b) {
     s.opensAt >= s.closesAt
   )
     return false;
+  if (b.source === "seoul") return serviceSchedule(b);
   if (s.kind === "always")
     return (
       ["gov24", "suwon", "youth", "welfare"].includes(b.source) &&
@@ -44,6 +46,10 @@ export function validSchedule(b) {
 }
 export function accepting(b, now) {
   return (
-    validSchedule(b) && b.schedule.opensAt <= now && now < b.schedule.closesAt
+    validSchedule(b) &&
+    b.schedule.opensAt <= now &&
+    now < b.schedule.closesAt &&
+    (b.source !== "seoul" ||
+      (now >= freshUntil(b) - 7 * 86400000 && now < freshUntil(b)))
   );
 }
