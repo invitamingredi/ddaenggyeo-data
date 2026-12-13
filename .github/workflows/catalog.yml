@@ -1,6 +1,11 @@
 name: Publish verified benefit catalogue
 on:
   workflow_dispatch:
+    inputs:
+      republish:
+        description: Republish even if all verified files are unchanged
+        type: boolean
+        default: false
   schedule:
     - cron: '17 19 * * *'
 permissions: {}
@@ -16,7 +21,6 @@ jobs:
       contents: read
       pages: read
     outputs:
-      changed: ${{ steps.collect.outputs.changed }}
       release_id: ${{ steps.collect.outputs.release_id }}
       artifact_id: ${{ steps.upload.outputs.artifact_id }}
       site_url: ${{ steps.pages.outputs.base_url }}
@@ -46,11 +50,11 @@ jobs:
         run: python -m collector.publish
       - id: upload
         uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
-        if: steps.collect.outputs.changed == 'true'
+        if: steps.collect.outputs.changed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.republish)
         with:
           path: data-build
   deploy:
-    if: needs.collect.outputs.changed == 'true'
+    if: needs.collect.result == 'success' && needs.collect.outputs.artifact_id != ''
     needs: collect
     runs-on: ubuntu-latest
     timeout-minutes: 25
