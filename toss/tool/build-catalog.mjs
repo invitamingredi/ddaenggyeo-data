@@ -23,7 +23,11 @@ export function buildTossCatalog(
   bundled = false,
   options = {},
 ) {
-  const scope = options.legacy ? legacyAudience : audience;
+  const scope = options.legacy
+    ? legacyAudience
+    : options.v4
+      ? "toss-nonrepayable-v4"
+      : audience;
   const source = JSON.parse(readFileSync(manifestPath));
   const compressed = readFileSync(gzipPath);
   if (
@@ -58,7 +62,7 @@ export function buildTossCatalog(
     if (item.source === "kosaf-notice" && !kind)
       throw Error("국가장학금 공고 검증 실패");
     if (kind && (!batch || accepting(item, batch.checkedAt))) {
-      const published = { ...item, kind, url: launchLink(item) };
+      const published = { ...item, kind, url: launchLink(item, scope) };
       if (item.source === "gov24") published.amount = "";
       if (
         item.source === "scholar" &&
@@ -68,7 +72,7 @@ export function buildTossCatalog(
         published.amount = "최대 " + item.amount;
       if (
         launchKind(published, scope) !== kind ||
-        launchLink(published) !== published.url
+        launchLink(published, scope) !== published.url
       )
         throw Error("공개 항목 재검증 실패");
       items.push(published);
@@ -101,8 +105,15 @@ if (
   process.argv[1] &&
   pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url
 ) {
-  const [manifestPath, gzipPath, out, mode] = process.argv.slice(2);
-  const options = mode === "--legacy" ? { legacy: true } : { seoul: mode };
+  const [manifestPath, gzipPath, out, mode, input] = process.argv.slice(2);
+  // The original publisher supplies a fourth positional path for v4.
+  const options =
+    mode === "--legacy"
+      ? { legacy: true }
+      : mode === "--v5"
+        ? { seoul: input }
+        : { seoul: mode, v4: Boolean(mode) };
+  if (mode === "--v5" && !input) throw Error("서울시 원본 경로 필요");
   console.log(
     JSON.stringify(
       buildTossCatalog(manifestPath, gzipPath, out, false, options),
