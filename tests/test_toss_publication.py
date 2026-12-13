@@ -28,7 +28,7 @@ def replay_mobile(out, _sources, previous):
 
 
 class PublishTests(unittest.TestCase):
-    def test_separate_v4_feed_and_failed_collection_stops_release(self):
+    def test_separate_v4_and_v5_feeds_and_failed_collection_stops_release(self):
         with tempfile.TemporaryDirectory() as temp, chdir(temp):
             for name in ("mobile", "toss"):
                 Path(name).symlink_to(ROOT / name, target_is_directory=True)
@@ -55,12 +55,15 @@ class PublishTests(unittest.TestCase):
                 ) as collect,
             ):
                 main()
-                paths = ("", "toss/", "toss/v4/")
+                paths = ("", "toss/", "toss/v4/", "toss/v5/")
                 m = [
                     json.loads(Path("data-build", p, "manifest.json").read_text())
                     for p in paths
                 ]
                 self.assertEqual(m[0]["tossV4Version"], m[2]["version"])
+                self.assertEqual(m[0]["tossV5Version"], m[3]["version"])
+                self.assertNotEqual(m[2]["version"], m[3]["version"])
+                self.assertEqual(collect.call_count, 1)
                 self.assertNotIn("seoul", m[0]["sources"])
                 self.assertNotIn("seoul", m[1]["sources"])
                 self.assertGreater(m[2]["sources"]["seoul"], 0)
@@ -73,8 +76,12 @@ class PublishTests(unittest.TestCase):
 
                 with patch("collector.verify_release.fetch", side_effect=local):
                     self.assertTrue(is_current(env["PAGES_URL"], expected))
-                    Path("data-build/toss/v4", m[2]["file"]).write_bytes(b"broken")
-                    self.assertFalse(is_current(env["PAGES_URL"], expected))
+                    for i in (3, 2):
+                        target = Path("data-build", paths[i], m[i]["file"])
+                        contents = target.read_bytes()
+                        target.write_bytes(b"broken")
+                        self.assertFalse(is_current(env["PAGES_URL"], expected))
+                        target.write_bytes(contents)
                 shutil.rmtree("data-build")
                 old = Path("outputs").read_bytes()
                 collect.side_effect = ValueError("offline")
