@@ -8,6 +8,7 @@ import { gunzipSync } from "node:zlib";
 import {
   audience,
   legacyAudience,
+  v4Audience,
   launchKind,
   launchLink,
 } from "../src/launch-policy.mjs";
@@ -97,7 +98,7 @@ test("초기 파일과 원격 파일은 같은 토스 목록을 생성하고 모
     assert.equal(payload.audience, audience);
     assert.deepEqual(
       payload.items.map((b) => b.id),
-      full.filter(launchKind).map((b) => b.id),
+      full.filter((b) => launchKind(b)).map((b) => b.id),
     );
     assert.ok(
       payload.items.every(
@@ -209,17 +210,34 @@ test("정부24는 단일 지원형태와 같은 서비스 ID의 공식 상세 �
     body: "물품 지급",
     kind: "현물",
     amount: "",
-    gov24: { forms: ["현물"], description: "물품 지급", detail },
+    gov24: {
+      forms: ["현물"],
+      description: "검증용\n물품 지급\n검증용",
+      detail,
+    },
   };
   assert.equal(launchKind(candidate), "현물");
   assert.equal(launchLink(candidate), detail);
   const current = {
-    ...candidate, id: "gov24:TEST00000001",
-    gov24: { ...candidate.gov24, detail: "https://plus.gov.kr/portal/benefitV2/benefitTotalSrvcList/benefitSrvcDtl?svcSeq=1&bnefType=all&svcId=TEST00000001" },
+    ...candidate,
+    id: "gov24:TEST00000001",
+    gov24: {
+      ...candidate.gov24,
+      detail:
+        "https://plus.gov.kr/portal/benefitV2/benefitTotalSrvcList/benefitSrvcDtl?svcSeq=1&bnefType=all&svcId=TEST00000001",
+    },
   };
+  assert.equal(launchLink(current), "");
+  current.url = current.gov24.detail;
   assert.equal(launchLink(current), current.gov24.detail);
   assert.equal(launchKind({ ...current, id: "gov24:TEST00000002" }), null);
-  assert.equal(launchLink({ ...current, gov24: { ...current.gov24, detail: current.gov24.detail + "&redirect=x" } }), "");
+  assert.equal(
+    launchLink({
+      ...current,
+      gov24: { ...current.gov24, detail: current.gov24.detail + "&redirect=x" },
+    }),
+    "",
+  );
   assert.equal(launchKind(candidate, legacyAudience), null);
   for (const change of [
     { forms: [] },
@@ -232,5 +250,113 @@ test("정부24는 단일 지원형태와 같은 서비스 ID의 공식 상세 �
     const item = { ...candidate, gov24: { ...candidate.gov24, ...change } };
     assert.equal(launchKind(item), null);
     assert.equal(launchLink(item), "");
+  }
+});
+
+test("v5는 공식 지원형태와 실제 지급 근거를 대조하고 기존 앱의 범위를 분리한다", () => {
+  const url = "https://www.gov.kr/portal/rcvfvrSvc/dtlEx/TEST00002";
+  const candidate = (kind, title, body) => ({
+    ...scholarship,
+    source: "gov24",
+    id: "gov24:TEST00002",
+    sourceName: "행정안전부",
+    sourceUrl: "https://www.data.go.kr/data/15113968/openapi.do",
+    agency: "검증용",
+    criteria: "주민",
+    manual: true,
+    amount: "",
+    kind,
+    title,
+    body,
+    url,
+    gov24: {
+      forms: [kind],
+      description: [title, body, "주민"].join("\n"),
+      detail: url,
+    },
+  });
+  for (const [kind, title, body] of [
+    ["현금", "출산지원금", "출산지원금 10만원 지급"],
+    ["현금", "명절 위문금", "대상자에게 위문금 지급"],
+    ["현금(장학금)", "대학생 장학금", "장학금 30만원 지급"],
+    ["시설이용", "공영주차장", "주차 요금 50% 할인"],
+    ["현금(감면)", "수도요금 할인", "수도 요금 20% 감면"],
+    ["현물", "결식 예방", "도시락 제공"],
+    ["기타(교육)", "주민 강좌", "무료 요리 강좌"],
+    ["이용권", "어르신 목욕", "목욕권 매월 2장 지급"],
+  ]) {
+    const b = candidate(kind, title, body);
+    assert.equal(launchKind(b), kind, title);
+    assert.equal(launchLink(b), url);
+    assert.equal(launchKind(b, legacyAudience), null);
+    assert.equal(launchKind(b, v4Audience), null);
+  }
+  const grant = candidate("현금", "출산지원금", "출산지원금 10만원 지급");
+  const excluded = [
+    candidate("현금", "운영 지원", "현금 10만원 지급"),
+    candidate("현금", "일반 지원금", "지원금 지급"),
+    candidate("현금", "교육비", "기관에 문의"),
+    candidate("현금", "출산지원금", "상품권으로 10만원 지급"),
+    candidate("기타(교육)", "무료 교육", "수강생 모집"),
+    candidate("시설이용", "시설 대관", "이용료 문의"),
+    { ...grant, gov24: { ...grant.gov24, forms: ["현금", "이용권"] } },
+    { ...grant, gov24: { ...grant.gov24, description: "출산지원금" } },
+    { ...grant, body: "장학금 지급" },
+    { ...grant, title: "사업명 불일치" },
+    { ...grant, criteria: "다른 대상" },
+    { ...grant, kind: "확인 필요" },
+    { ...grant, amount: "100만원" },
+    { ...grant, documents: "등록 후 보증서 제출" },
+    { ...grant, checkQuotes: ["지급 후 일부 납부"] },
+    { ...grant, contact: "신용카드 발급" },
+    { ...grant, method: "https://example.invalid/%EB%8C%80%EC%B6%9C" },
+    {
+      ...grant,
+      gov24: {
+        ...grant.gov24,
+        description: grant.gov24.description + " 대부 연계",
+      },
+    },
+    ...[
+      "원금",
+      "대\u200b·출",
+      "상-환 여부 별도",
+      "지원 방식은 미정",
+      "상환 불필요 대출",
+      "보험료 지원",
+      "조건부",
+      "지급 조건은 기관 확인",
+      "반납 의무",
+      "융자와 혼합",
+      "신청 종료",
+      "병원 예약",
+      "비대면 진료",
+      "부동산 중개",
+      "진료 예약",
+      "금융상품",
+      "지원 형태 불분명",
+      "노란우산공제",
+      "예산 소진 시",
+      "졸업 후 돌려주는 방식",
+      "원&#44552; 분납",
+      "거치 후 납부",
+      "금액의 절반을 나중에 납부",
+    ].map((method) => ({ ...grant, method })),
+  ];
+  for (const b of excluded) {
+    assert.equal(launchKind(b), null, b.method);
+    assert.equal(launchLink(b), "");
+  }
+});
+
+test("서울시 진료 예약은 무료 접수라도 토스에서 제외", () => {
+  const [education] = fromSeoul(JSON.parse(readFileSync(seoul)));
+  const item = {
+    ...education, kind: "진료·복지 예약",
+    reservation: { ...education.reservation, group: "진료복지" },
+  };
+  for (const scope of [legacyAudience, v4Audience, audience]) {
+    assert.equal(launchKind(item, scope), null);
+    assert.equal(launchLink(item, scope), "");
   }
 });
