@@ -78,27 +78,28 @@ def main():
     )
     toss = json.loads((out / "toss/manifest.json").read_text())
     manifest["tossVersion"] = toss["version"]
-    expanded = None
+    editions = {}
     if os.environ.get("TOSS_V4") == "1":
         evidence = Path(".cache/seoul.json")
         total = collect_seoul(evidence, old.get("seoulTotal", 0))
-        destination = out / "toss/v4"
-        subprocess.run(
-            [
-                "node",
-                "toss/tool/build-catalog.mjs",
-                out / "manifest.json",
-                out / manifest["file"],
-                destination,
-                evidence,
-            ],
-            check=True,
-        )
-        expanded = json.loads((destination / "manifest.json").read_text())
-        manifest["tossV4Version"] = expanded["version"]
+        for edition in ("v4", "v5"):
+            destination = out / "toss" / edition
+            subprocess.run(
+                [
+                    "node", "toss/tool/build-catalog.mjs", out / "manifest.json",
+                    out / manifest["file"], destination,
+                    *(["--v5"] if edition == "v5" else []), evidence,
+                ],
+                check=True,
+            )
+            meta = json.loads((destination / "manifest.json").read_text())
+            if meta.get("audience") != f"toss-nonrepayable-{edition}":
+                raise ValueError("Unexpected Toss audience")
+            editions[f"toss/{edition}/"] = meta
+            manifest[f"toss{edition.upper()}Version"] = meta["version"]
         manifest["seoulTotal"] = total
-    elif old.get("tossV4Version"):
-        raise ValueError("Cannot drop an existing v4 catalogue")
+    elif old.get("tossV4Version") or old.get("tossV5Version"):
+        raise ValueError("Cannot drop an existing Toss catalogue")
     docs = {}
     for key, title in [("privacy", "개인정보처리방침"), ("terms", "이용약관")]:
         content = html.escape(Path(f"mobile/assets/{key}.txt").read_text())
@@ -110,11 +111,10 @@ def main():
     manifest["documentsVersion"] = docs_hash
     atomic(out / "manifest.json", json.dumps(manifest).encode())
     feeds = [("", manifest), ("toss/", toss)]
-    if expanded:
-        feeds.append(("toss/v4/", expanded))
+    feeds.extend(editions.items())
     check_export(out, feeds, credentials)
-    expected = release_id(manifest, toss, expanded)
-    # A matching version alone cannot prove that both downloadable files exist.
+    expected = release_id(manifest, toss, *editions.values())
+    # A matching version alone cannot prove that all downloadable files exist.
     changed = old != manifest or not is_current(base, expected)
     with open(os.environ["GITHUB_OUTPUT"], "a") as f:
         f.write(f"release_id={expected}\n")

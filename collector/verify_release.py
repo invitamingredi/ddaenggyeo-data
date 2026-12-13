@@ -1,4 +1,4 @@
-"""Check the two static feeds served to clients against the manifests built in CI."""
+"""Check the static feeds served to clients against the manifests built in CI."""
 
 import argparse
 import gzip
@@ -10,8 +10,8 @@ from urllib.parse import urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 
-def release_id(mobile, toss, expanded=None):
-    versions = [mobile, toss] if expanded is None else [mobile, toss, expanded]
+def release_id(mobile, toss, expanded=None, v5=None):
+    versions = [m for m in (mobile, toss, expanded, v5) if m is not None]
     pair = json.dumps(versions, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(pair).hexdigest()
 
@@ -36,11 +36,16 @@ def is_current(base, expected):
             for path in ("manifest.json", "toss/manifest.json")
         ]
         prefixes = ["", "toss/"]
-        if manifests[0].get("tossV4Version"):
-            prefixes.append("toss/v4/")
-            manifests.append(json.loads(fetch(urljoin(base, "toss/v4/manifest.json"))))
-            if manifests[2].get("version") != manifests[0]["tossV4Version"]:
+        for edition in ("v4", "v5"):
+            version = manifests[0].get(f"toss{edition.upper()}Version")
+            if not version:
+                continue
+            prefix = f"toss/{edition}/"
+            meta = json.loads(fetch(urljoin(base, prefix + "manifest.json")))
+            if meta.get("version") != version or meta.get("audience") != f"toss-nonrepayable-{edition}":
                 return False
+            prefixes.append(prefix)
+            manifests.append(meta)
         if release_id(*manifests) != expected:
             return False
         for prefix, manifest in zip(prefixes, manifests):
