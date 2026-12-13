@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
@@ -13,7 +14,7 @@ from .build_io import atomic
 from .evidence import quotes
 from .normalize import normalize
 from .schedule import POLICY, KST, accepting, valid_schedule
-from .sources import LICENSE, SOURCES, api_dataset, file_dataset
+from .sources import LICENSE, SOURCES, TransferError, api_dataset, file_dataset, request, source_url
 
 
 def encode(value):
@@ -97,12 +98,46 @@ def validate(items):
         seen.add(b["id"])
 
 
+def recover_file(name, revision, old, now):
+    """Only use still-open published rows of the exact same licensed file."""
+    if not revision or old.get("fileRevisions", {}).get(name) != revision:
+        raise ValueError(f"{name}: missing or changed official file revision")
+    base = os.environ.get("PAGES_URL", "").rstrip("/")
+    version = old.get("version", "")
+    if (not base.startswith("https://") or not re.fullmatch("[a-f0-9]{64}", version)
+            or old.get("file") != f"catalog-{version}.json.gz"
+            or old.get("schema") != 1 or old.get("schedulePolicy") != POLICY):
+        raise ValueError("Invalid recovery manifest")
+    blob = request(base + "/" + old["file"]).content
+    if hashlib.sha256(blob).hexdigest() != old["sha256"]:
+        raise ValueError("Recovery download mismatch")
+    raw = gzip.decompress(blob)
+    if hashlib.sha256(raw).hexdigest() != version:
+        raise ValueError("Recovery version mismatch")
+    payload = json.loads(raw)
+    items = payload["items"]
+    if (payload.get("schema") != 1 or payload.get("schedulePolicy") != POLICY
+            or payload.get("audience") or len(items) != old["count"]
+            or Counter(b["source"] for b in items) != old["sources"]):
+        raise ValueError("Invalid recovery payload")
+    validate(items)
+    if any(source_url(name) in b.get("otherSources", []) or
+           (b["source"] == name and (b.get("otherSources") or b["sourceUrl"] != source_url(name)))
+           for b in items):
+        raise ValueError("Ambiguous recovery provenance")
+    selected = {name, national.SOURCE} if name == "scholar" else {name}
+    # Do not refresh proof timestamps, invent a new round, or restore closed entries.
+    return [b for b in items if b["source"] in selected and accepting(b["schedule"], now)]
+
+
 def build(out, sources, cached=None, previous=None, now=None):
     now = now or datetime.now(KST)
     pinned = (
         national.benefit(national.current_round()) if "scholar" in sources else None
     )
     pinned_conflict = False
+    old = json.loads(previous.read_text()) if previous else {}
+    revisions = {}
     totals = {}
     records = {}
     observed = {}
@@ -113,11 +148,27 @@ def build(out, sources, cached=None, previous=None, now=None):
         if cached:
             stamp, rows = json.loads((cached / (name + ".json")).read_text())
         else:
-            stamp, rows = (
-                file_dataset(name)
-                if SOURCES[name][2] == "fileData"
-                else api_dataset(name)
-            )
+            print(f"Collecting {name}", flush=True)
+            try:
+                stamp, rows = (
+                    file_dataset(name, revisions=revisions)
+                    if SOURCES[name][2] == "fileData"
+                    else api_dataset(name)
+                )
+            except TransferError as exc:
+                # A changed/missing listing, API failure or invalid data still blocks release.
+                if name not in revisions:
+                    raise
+                prior = recover_file(name, revisions[name], old, now)
+                if name == "scholar":
+                    pinned_conflict = True
+                for item in prior:
+                    if item["id"] in records:
+                        raise ValueError("Duplicate recovery row")
+                    records[item["id"]] = item
+                totals[name] = old["sourceTotals"][name]
+                print(f"::warning::{name}: {exc}. Kept {len(prior)} open rows from verified release.")
+                continue
         if not rows:
             raise ValueError(f"{name}: empty official source")
         totals[name] = len(rows)
@@ -150,7 +201,6 @@ def build(out, sources, cached=None, previous=None, now=None):
         records.pop(ident, None)
     if not totals:
         raise ValueError("No official sources configured")
-    old = json.loads(previous.read_text()) if previous else {}
     if pinned and not pinned_conflict and accepting(pinned["schedule"], now):
         records[pinned["id"]] = pinned
     items = sorted(merge_exact_duplicates(records.values()), key=lambda b: b["id"])
@@ -175,6 +225,8 @@ def build(out, sources, cached=None, previous=None, now=None):
         "schedulePolicy": POLICY,
         "sourceTotals": totals,
     }
+    if revisions:
+        manifest["fileRevisions"] = revisions
     out.mkdir(parents=True, exist_ok=True)
     atomic(out / manifest["file"], zipped)
     atomic(out / "manifest.json", encode(manifest))

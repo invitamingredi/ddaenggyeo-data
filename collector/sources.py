@@ -1,10 +1,13 @@
 """Official-source adapters. No profile data enters this process."""
 
 import csv
+import hashlib
 import io
 import json
 import os
 import re
+import random
+import time
 from datetime import date
 from pathlib import Path
 from xml.etree import ElementTree
@@ -28,22 +31,51 @@ def source_url(source):
     return f"{PORTAL}/data/{number}/{kind}.do"
 
 
+class TransferError(RuntimeError):
+    """Transient network error after bounded retry, with no URL or credentials."""
+
+
 def request(url, *, data=None, params=None):
-    try:
-        authenticated = bool(params and ("serviceKey" in params or "apiKeyNm" in params))
-        response = requests.request(
-            "POST" if data else "GET", url, params=params, data=data, timeout=(12, 90),
-            allow_redirects=not authenticated,
-        )
-        response.raise_for_status()
-        if authenticated and response.status_code != 200:
-            raise RuntimeError("Unexpected API response")
-        return response
-    except requests.RequestException as exc:
-        # Some API URLs contain credentials. Keep them out of CI logs.
-        raise RuntimeError(
-            f"Official source request failed ({type(exc).__name__})"
-        ) from None
+    # Both POST endpoints are read-only official file lookups. Never redirect keys.
+    authenticated = bool(params and ("serviceKey" in params or "apiKeyNm" in params))
+    for attempt in range(4):
+        try:
+            response = requests.request(
+                "POST" if data else "GET", url, params=params, data=data,
+                timeout=(12, 90), allow_redirects=not authenticated, verify=True,
+            )
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise RuntimeError("Unexpected official response status")
+            return response
+        except requests.RequestException as exc:
+            code = exc.response.status_code if exc.response is not None else None
+            reason = type(exc).__name__ + (f" HTTP {code}" if code else "")
+            # Trust failures must not be downgraded to an insecure connection.
+            if isinstance(exc, requests.exceptions.SSLError) and any(
+                tag in str(exc).upper() for tag in (
+                    "CERTIFICATE_VERIFY_FAILED", "CERTIFICATE VERIFY FAILED",
+                    "HOSTNAME MISMATCH", "CERTIFICATE HAS EXPIRED",
+                )
+            ):
+                raise RuntimeError("Official source certificate verification failed") from None
+            retryable = isinstance(exc, (
+                requests.ConnectionError, requests.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+            )) or code in (408, 429, 500, 502, 503, 504)
+            if not retryable:
+                raise RuntimeError(f"Official source request failed ({reason})") from None
+            if attempt == 3:
+                raise TransferError(f"Transfer failed after 4 attempts ({reason})") from None
+            wait = (2, 6, 16)[attempt] + random.uniform(0, 1)
+            if code == 429:
+                delay = exc.response.headers.get("Retry-After", "")
+                if delay.isdecimal():
+                    if int(delay) > 90:
+                        raise TransferError("Source rate limit") from None
+                    wait = max(wait, int(delay))
+            print(f"Retry {attempt + 1}/3 after {reason}", flush=True)
+            time.sleep(wait)
 
 
 def metadata(source):
@@ -82,10 +114,16 @@ def parse_file(content, fmt):
     raise ValueError(f"Unsupported format {fmt}")
 
 
-def file_dataset(source, cache=None):
+def file_dataset(source, cache=None, revisions=None):
     page, meta = metadata(source)
     args = re.search(r"fn_fileDataDown\(([^)]*)\)", page)
     number, detail, attachment, serial, _ = re.findall("'([^']*)'", args[1])
+    if number != SOURCES[source][0] or not detail or not serial:
+        raise ValueError(f"{source}: unexpected download identifier")
+    count = re.search(r'전체 행</strong>\s*<div class="value">([\d,]+)', page)
+    if not count:
+        raise ValueError(f"{source}: missing official row count")
+    stamp = date.fromisoformat(meta["alternateName"].split("_")[-1]).isoformat()
     info = request(
         PORTAL + "/tcs/dss/selectFileDataDownload.do",
         data={
@@ -98,6 +136,13 @@ def file_dataset(source, cache=None):
     ).json()
     if info["status"] is not True:
         raise ValueError(f"{source}: download unavailable")
+    if not info.get("atchFileId") or info.get("fileDetailSn") in (None, ""):
+        raise ValueError(f"{source}: missing file identity")
+    # Bind recovery to the current, licensed file listing, never just a source name.
+    if revisions is not None:
+        identity = [number, detail, info["atchFileId"], info["fileDetailSn"], stamp, count[1],
+                    meta.get("dateModified"), meta["encodingFormat"], meta["license"]["name"]]
+        revisions[source] = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     content = request(
         PORTAL + "/cmm/cmm/fileDownload.do",
         params={
@@ -107,10 +152,8 @@ def file_dataset(source, cache=None):
         },
     ).content
     rows = parse_file(content, meta["encodingFormat"].lower())
-    count = re.search(r'전체 행</strong>\s*<div class="value">([\d,]+)', page)
-    if not count or len(rows) != int(count[1].replace(",", "")):
+    if len(rows) != int(count[1].replace(",", "")):
         raise ValueError(f"{source}: incomplete file, received {len(rows)}")
-    stamp = date.fromisoformat(meta["alternateName"].split("_")[-1]).isoformat()
     if cache:
         Path(cache).mkdir(parents=True, exist_ok=True)
         Path(cache, source + ".json").write_text(
