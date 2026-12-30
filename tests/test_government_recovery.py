@@ -4,9 +4,12 @@ import os
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
+from datetime import datetime
 
 from collector.build import government_link_shape
+from collector.normalize import normalize
 from collector.publish import check_government_counts
+from collector.schedule import accepting, KST
 from collector.sources import api_dataset, SnapshotChanged
 
 
@@ -48,6 +51,40 @@ class GovernmentRecovery(unittest.TestCase):
     def test_stop_after_three_unstable_snapshots(self):
         with self.assertRaises(SnapshotChanged):
             self.fetch([response(1, 1)] * 3)
+
+    def test_missing_modes_require_matching_explicit_periods_and_full_safety_checks(self):
+        def window(period, mode=None, detail=None, **changed):
+            ident = "TEST00000001"
+            pages = [response(1, 1, ident) for _ in range(3)]
+            for page in pages[:2]:
+                row = page.json()["data"][0]
+                row.update(신청기한=period, 신청기한유형=mode,
+                           상세조회URL="https://plus.gov.kr/portal/benefitV2/benefitTotalSrvcList/"
+                           "benefitSrvcDtl?svcSeq=1&bnefType=all&svcId=" + ident)
+                if mode == "missing":
+                    del row["신청기한유형"]
+            del pages[1].json()["data"][0]["상세조회URL"]
+            pages[1].json()["data"][0].update(detail or {})
+            pages[0].json()["data"][0].update(changed)
+            rows, _, _ = self.fetch(pages)
+            return normalize("gov24", rows[0], "2026-12-14")["schedule"]
+
+        for mode in (None, "", "missing"):
+            always = window("상시 신청", mode)
+            self.assertEqual(always["kind"], "always")
+            self.assertFalse(accepting(always, datetime(2026, 12, 21, tzinfo=KST)))
+            dates = window("2026-12-13 ~ 2026-12-15 18:00", mode)
+            self.assertTrue(accepting(dates, datetime(2026, 12, 14, tzinfo=KST)))
+            self.assertFalse(accepting(dates, datetime(2026, 12, 15, 18, tzinfo=KST)))
+        for period in ("", "미정", "수시", "추후 공고", "2026-12-14", "상시 신청(예산 소진 시)"):
+            self.assertIsNone(window(period))
+        for detail in [dict(신청기한=""), dict(신청기한="2026-12-13 ~ 2026-12-15"),
+                       dict(신청기한유형="상시신청"), dict(지원내용="예산 소진 시 종료"),
+                       dict(신청방법="선착순"), dict(서비스명="2024년 모집")]:
+            self.assertIsNone(window("상시신청", detail=detail))
+        for mode in ("기간설정", "미확인"):
+            self.assertIsNone(window("상시신청", mode))
+        self.assertIsNone(window("상시신청", 상세조회URL=""))
 
     def test_unsupported_link_logs_no_query_values(self):
         url = "https://plus.gov.kr/portal/benefit?svcId=do-not-log"
