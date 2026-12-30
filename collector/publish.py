@@ -17,6 +17,27 @@ from .seoul import collect as collect_seoul
 from .verify_release import is_current, release_id
 
 
+def check_government_counts(mobile, editions, old):
+    # Dec 14's verified counts also protect recovery when the live release
+    # already has zero government records. The legacy scholarship feed has none.
+    baseline = {"mobile": 5236, "v4": 91, "v5": 1670}
+    previous = old.get("gov24Published", {})
+    feeds = {"mobile": mobile}
+    for edition in ("v4", "v5"):
+        key = f"toss/{edition}/"
+        if key in editions or old.get(f"toss{edition.upper()}Version"):
+            feeds[edition] = editions[key]
+    counts = {k: m["sources"].get("gov24", 0) for k, m in feeds.items()}
+    print(f"gov24: published candidates {counts}", flush=True)
+    for name, count in counts.items():
+        prior = max(baseline[name], previous.get(name, 0))
+        if name == "mobile":
+            prior = max(prior, old.get("sources", {}).get("gov24", 0))
+        if count * 5 < prior * 4:
+            raise ValueError(f"gov24: {name} output collapsed ({count} vs {prior})")
+    mobile["gov24Published"] = counts
+
+
 def check_export(directory, feeds, credentials):
     allowed = {"privacy.html", "terms.html"}
     for prefix, meta in feeds:
@@ -56,9 +77,10 @@ def main():
         previous = Path(".cache/published-manifest.json")
         previous.parent.mkdir(exist_ok=True)
         atomic(previous, response.content)
+    sources = os.environ["CATALOG_SOURCES"].split(",")
     manifest = build(
         out,
-        os.environ["CATALOG_SOURCES"].split(","),
+        sources,
         previous=previous or Path("mobile/assets/manifest.json"),
     )
     # Keep credentials out of subprocesses and the Pages artifact.
@@ -100,6 +122,8 @@ def main():
         manifest["seoulTotal"] = total
     elif old.get("tossV4Version") or old.get("tossV5Version"):
         raise ValueError("Cannot drop an existing Toss catalogue")
+    if "gov24" in sources or "gov24" in old.get("sourceTotals", {}):
+        check_government_counts(manifest, editions, old)
     docs = {}
     for key, title in [("privacy", "개인정보처리방침"), ("terms", "이용약관")]:
         content = html.escape(Path(f"mobile/assets/{key}.txt").read_text())

@@ -8,6 +8,7 @@ import os
 import re
 import random
 import time
+from collections import Counter
 from datetime import date
 from pathlib import Path
 from xml.etree import ElementTree
@@ -162,6 +163,10 @@ def file_dataset(source, cache=None, revisions=None):
     return stamp, rows
 
 
+class SnapshotChanged(ValueError):
+    """Discard this entire collection. Never join pages from different attempts."""
+
+
 def api_pages(url, params, youth=False):
     result = []
     total = None
@@ -182,14 +187,17 @@ def api_pages(url, params, youth=False):
         else:
             batch, size = data["data"], int(data["totalCount"])
             if int(data.get("page", page)) != page or int(data.get("currentCount", len(batch))) != len(batch):
-                raise ValueError("API page mismatch")
+                raise SnapshotChanged(f"API page mismatch at page {page}")
         if (total is not None and total != size) or not batch:
-            raise ValueError("Incomplete or changing API page set")
+            raise SnapshotChanged(
+                f"Incomplete or changing API page set at page {page} "
+                f"(expected {total}, reported {size}, received {len(batch)})"
+            )
         total = size
         result.extend(batch)
         page += 1
     if len(result) != total:
-        raise ValueError("API total mismatch")
+        raise SnapshotChanged("API total mismatch")
     return result
 
 
@@ -205,21 +213,39 @@ def api_dataset(source):
     params = {"serviceKey": os.environ["DATA_GO_KR_KEY"].strip(), "returnType": "JSON"}
     if not params["serviceKey"]:
         raise ValueError("Missing government API credential")
-    pages = [
-        api_pages("https://api.odcloud.kr/api/gov24/v3/" + path, params)
-        for path in ("serviceList", "serviceDetail", "supportConditions")
-    ]
+    for attempt in range(3):
+        try:
+            rows = government_snapshot(params)
+            return meta["dateModified"][:10], rows
+        except SnapshotChanged as exc:
+            if attempt == 2:
+                raise
+            print(f"gov24: {exc}; restarting snapshot {attempt + 2}/3", flush=True)
+            time.sleep((10, 30)[attempt] + random.uniform(0, 3))
+
+
+def government_snapshot(params):
+    # A catalogue update may move rows between pages or between the three
+    # resources. Even when counts match we must compare the complete ID sets.
+    pages = []
+    for path in ("serviceList", "serviceDetail", "supportConditions"):
+        try:
+            rows = api_pages("https://api.odcloud.kr/api/gov24/v3/" + path, params)
+        except SnapshotChanged as exc:
+            raise SnapshotChanged(f"{path}: {exc}") from None
+        pages.append(rows)
 
     def index(rows):
         mapped = {str(row["서비스ID"]): row for row in rows}
         if len(mapped) != len(rows) or any(not row.get("서비스ID") for row in rows):
-            raise ValueError("Invalid or duplicate government service ID")
+            raise SnapshotChanged("Invalid or duplicate government service ID")
         return mapped
 
     base, details, conditions = map(index, pages)
     if base.keys() != details.keys() or base.keys() != conditions.keys():
-        raise ValueError("Incomplete government service details")
+        raise SnapshotChanged("Incomplete government service details")
     rows = []
+    audit = Counter()
     for k, summary in base.items():
         parts = [summary, details[k], conditions.get(k, {})]
         if any("신청기한" not in part for part in parts[:2]):
@@ -255,6 +281,12 @@ def api_dataset(source):
         )
         periods = {str(part["신청기한"] or "").strip() for part in parts[:2]}
         types = {part.get("신청기한유형") for part in parts[:2]}
+        for label, part in zip(("list", "detail"), parts[:2]):
+            audit[label + "_has_period"] += bool(part["신청기한"])
+            audit[label + "_has_mode"] += bool(part.get("신청기한유형"))
+        audit["period_conflicts"] += len(periods) > 1
+        audit["mode_conflicts"] += len(types) > 1
         combined["신청기한"] = periods.pop() if len(periods) == len(types) == 1 else ""
         rows.append(combined)
-    return meta["dateModified"][:10], rows
+    print(f"gov24: joined {len(rows)}, {dict(audit)}", flush=True)
+    return rows

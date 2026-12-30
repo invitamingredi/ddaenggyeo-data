@@ -17,6 +17,17 @@ from .schedule import POLICY, KST, accepting, valid_schedule
 from .sources import LICENSE, SOURCES, TransferError, api_dataset, file_dataset, request, source_url
 
 
+def government_link_shape(url):
+    # Only expose the route and parameter names of a known public host.
+    route, _, query = url.partition("?")
+    if not re.fullmatch(r"https?://(?:plus|www)\.gov\.kr/[A-Za-z0-9_./-]{1,130}", route):
+        return "missing" if not url else "other"
+    names = [pair.partition("=")[0] for pair in query.split("&") if "=" in pair]
+    return re.sub(r"[A-Za-z0-9]*\d{5,}[A-Za-z0-9]*", "*", route) + "?" + "&".join(
+        key if re.fullmatch(r"[a-zA-Z_]{1,24}", key) else "*" for key in names[:8]
+    )
+
+
 def encode(value):
     return json.dumps(
         value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
@@ -177,8 +188,19 @@ def build(out, sources, cached=None, previous=None, now=None):
             if not cached and SOURCES[name][2] == "openapi"
             else stamp[:10]
         )
+        audit = Counter()
+        rejected_links = Counter()
         for row in rows:
             b = normalize(name, row, stamp, verified)
+            if name == "gov24":
+                audit["period_present"] += bool(row.get("신청기한"))
+                audit["valid_link"] += bool(b["url"])
+                audit["verified_window"] += bool(b["schedule"])
+                audit["open"] += accepting(b["schedule"], now)
+                audit["always_mode"] += row.get("신청기한유형") == "상시신청"
+                audit["always_period"] += str(row.get("신청기한")).replace(" ", "") == "상시신청"
+                if not b["url"]:
+                    rejected_links[government_link_shape(b["gov24"]["detail"])] += 1
             if pinned and national.same_as_verified_round(b, pinned):
                 if not national.compatible_window(b, pinned):
                     pinned_conflict = True
@@ -197,6 +219,10 @@ def build(out, sources, cached=None, previous=None, now=None):
             if b["id"] in records and records[b["id"]] != b:
                 raise ValueError(f"Conflicting ID {b['id']}")
             records[b["id"]] = b
+        if name == "gov24":
+            print(f"gov24: raw={len(rows)}, {dict(audit)}", flush=True)
+            if rejected_links:
+                print(f"gov24: unsupported routes {rejected_links.most_common(3)}", flush=True)
     for ident in disputed:
         records.pop(ident, None)
     if not totals:
