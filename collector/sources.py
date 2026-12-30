@@ -280,13 +280,21 @@ def government_snapshot(params):
             )
         )
         periods = {str(part["신청기한"] or "").strip() for part in parts[:2]}
-        types = {part.get("신청기한유형") for part in parts[:2]}
+        types = {
+            "" if part.get("신청기한유형") is None else str(part["신청기한유형"]).strip()
+            for part in parts[:2]
+        }
         for label, part in zip(("list", "detail"), parts[:2]):
             audit[label + "_has_period"] += bool(part["신청기한"])
             audit[label + "_has_mode"] += bool(part.get("신청기한유형"))
         audit["period_conflicts"] += len(periods) > 1
         audit["mode_conflicts"] += len(types) > 1
-        combined["신청기한"] = periods.pop() if len(periods) == len(types) == 1 else ""
+        # The optional mode can be null in both API resources. The official
+        # application text, not a guessed mode, is the evidence of a window.
+        agreed = len(periods) == len(types) == 1 and "" not in periods
+        combined["신청기한"] = next(iter(periods)) if agreed else ""
+        combined["신청기한유형"] = next(iter(types)) if agreed else ""
+        combined["_confirmed_period"] = combined["신청기한"]
         rows.append(combined)
     print(f"gov24: joined {len(rows)}, {dict(audit)}", flush=True)
     return rows

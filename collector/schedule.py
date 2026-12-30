@@ -25,10 +25,15 @@ def point(value):
 
 
 def schedule(source, r, period, verified_day):
-    if source == "gov24" and "신청기한유형" in r:
-        mode = r["신청기한유형"]
+    if source == "gov24":
+        mode = r.get("신청기한유형")
         continuous = re.sub(r"\s+", "", period) in ALWAYS
-        if mode not in ("상시신청", "직접입력", "기간설정") or continuous != (mode == "상시신청"):
+        if mode:
+            if mode not in ("상시신청", "직접입력", "기간설정") or continuous != (mode == "상시신청"):
+                return None
+        elif ("신청기한유형" in r or "_types" in r) and (
+            not period or period != r.get("_confirmed_period")
+        ):
             return None
         if continuous:
             text = " ".join(r.get(k, "") for k in ("서비스명", "신청방법", "지원내용", "_eligibility"))
