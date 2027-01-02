@@ -14,6 +14,7 @@ import requests
 from .build import build
 from .build_io import atomic
 from .seoul import collect as collect_seoul
+from .sources import ConnectionUnavailable
 from .verify_release import is_current, release_id
 
 
@@ -145,5 +146,16 @@ def main():
         f.write(f"changed={str(changed).lower()}\n")
 
 
+def run():
+    try:
+        main()
+    except ConnectionUnavailable as exc:
+        # EX_TEMPFAIL lets CI repeat collection on a fresh runner. Never emit
+        # publication outputs for a partial collection.
+        print(f"Official source connection unavailable: {exc}", flush=True)
+        return 75
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run())

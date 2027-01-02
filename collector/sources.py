@@ -36,9 +36,14 @@ class TransferError(RuntimeError):
     """Transient network error after bounded retry, with no URL or credentials."""
 
 
+class ConnectionUnavailable(TransferError):
+    """Every attempt failed before obtaining a response from the source."""
+
+
 def request(url, *, data=None, params=None):
     # Both POST endpoints are read-only official file lookups. Never redirect keys.
     authenticated = bool(params and ("serviceKey" in params or "apiKeyNm" in params))
+    connection_only = True
     for attempt in range(4):
         try:
             response = requests.request(
@@ -51,6 +56,11 @@ def request(url, *, data=None, params=None):
             return response
         except requests.RequestException as exc:
             code = exc.response.status_code if exc.response is not None else None
+            connection_only = (
+                connection_only and code is None
+                and isinstance(exc, requests.ConnectionError)
+                and not isinstance(exc, requests.exceptions.SSLError)
+            )
             reason = type(exc).__name__ + (f" HTTP {code}" if code else "")
             # Trust failures must not be downgraded to an insecure connection.
             if isinstance(exc, requests.exceptions.SSLError) and any(
@@ -67,7 +77,8 @@ def request(url, *, data=None, params=None):
             if not retryable:
                 raise RuntimeError(f"Official source request failed ({reason})") from None
             if attempt == 3:
-                raise TransferError(f"Transfer failed after 4 attempts ({reason})") from None
+                error = ConnectionUnavailable if connection_only else TransferError
+                raise error(f"Transfer failed after 4 attempts ({reason})") from None
             wait = (2, 6, 16)[attempt] + random.uniform(0, 1)
             if code == 429:
                 delay = exc.response.headers.get("Retry-After", "")
