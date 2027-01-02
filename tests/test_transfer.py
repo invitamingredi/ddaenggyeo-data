@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 import requests
 
 from collector.build import build, recover_file
+from collector.publish import run
 from collector.schedule import KST, accepting
 from collector.sources import TransferError, request
 
@@ -20,6 +21,39 @@ NOW = datetime(2026, 12, 14, 9, tzinfo=KST)
 
 
 class TransferTests(unittest.TestCase):
+    def test_new_runner_only_for_exhausted_connection_failures(self):
+        timeout = requests.ConnectTimeout("SECRET")
+        for errors in ([timeout] * 4, [requests.ConnectionError("SECRET")] * 4):
+            stream = io.StringIO()
+            with (
+                patch("collector.sources.time.sleep"),
+                patch("collector.sources.requests.request", side_effect=errors) as send,
+                patch("collector.publish.main", side_effect=lambda: request("https://example.invalid")),
+                redirect_stdout(stream),
+            ):
+                self.assertEqual(run(), 75)
+                self.assertEqual(send.call_count, 4)
+                self.assertNotIn("SECRET", stream.getvalue())
+        for error in (
+            requests.exceptions.SSLError("CERTIFICATE_VERIFY_FAILED"),
+            requests.HTTPError(response=Mock(status_code=403)),
+            requests.HTTPError(response=Mock(status_code=429, headers={})),
+            requests.HTTPError(response=Mock(status_code=503)),
+        ):
+            with (
+                patch("collector.sources.time.sleep"),
+                patch("collector.sources.requests.request", side_effect=[error] + [timeout] * 3),
+                patch("collector.publish.main", side_effect=lambda: request("https://example.invalid")),
+                redirect_stdout(io.StringIO()),
+                self.assertRaises(RuntimeError),
+            ):
+                run()
+        with patch("collector.publish.main", side_effect=ValueError("invalid data")):
+            with self.assertRaises(ValueError):
+                run()
+        with patch("collector.publish.main", return_value=None):
+            self.assertEqual(run(), 0)
+
     def test_retries_just_the_failed_request_with_tls_and_redacted_logs(self):
         ok = Mock(status_code=200)
         temporary = requests.exceptions.SSLError("EOF in transfer SECRET")
