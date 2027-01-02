@@ -13,6 +13,8 @@ from .sources import LICENSE, parse_file, request
 
 PAGE = "https://data.seoul.go.kr/dataList/OA-20497/S/1/datasetView.do"
 CSV = "https://datafile.seoul.go.kr/bigfile/iot/sheet/csv/download.do"
+JSON_FILE = "https://datafile.seoul.go.kr/bigfile/iot/sheet/json/download.do"
+SHEET = "https://data.seoul.go.kr/dataList/dataView.do"
 LINK = "https://yeyak.seoul.go.kr/web/reservation/selectReservView.do?rsv_svc_id="
 FIELDS = "서비스ID 서비스명 서비스대상 서비스상태 결제방법 지역명 장소명 대분류명 소분류명 바로가기URL 연락처 접수시작일시 접수종료일시 서비스개시종료일시 서비스구분".split()
 
@@ -48,9 +50,45 @@ def time(value):
     return datetime.fromisoformat(value).replace(tzinfo=KST)
 
 
-def extract(content, stamp, now, prior_count=0):
+def verify_drop(rows, query):
+    # The daily reservation sheet shrinks when old offers roll off. Check
+    # its published count and a separate official export, never a lower floor.
+    if not query:
+        raise ValueError("서울시 자료 급감, 추가 확인 필요")
+    page = request(SHEET, params={"onepagerow": 1000, **query}).content.decode("utf-8")
+    # The sheet response is a JS literal. Only read its fixed count header.
+    header = re.match(
+        r'\s*\{result:"ok",page:\s*\{pageNo:1,\s*pageCount:\s*\d+,'
+        r'\s*totalCount:\s*(\d+),\s*listCount:\s*(\d+)\},list:\[',
+        page,
+    )
+    if not header or any(int(n) != len(rows) for n in header.groups()):
+        raise ValueError("서울시 공식 전체 건수와 CSV 불일치")
+    alternate = json.loads(request(JSON_FILE, data=query).content)
+    if alternate["DESCRIPTION"]["SVCID"] != "서비스ID":
+        raise ValueError("서울시 JSON 자료 양식 변경")
+    records = alternate["DATA"]
+    by_id = {item["svcid"]: item for item in records}
+    if len(records) != len(rows) or len(by_id) != len(rows):
+        raise ValueError("서울시 JSON 서비스 누락 또는 중복")
+    fields = {
+        "svcstatnm": "서비스상태", "payatnm": "결제방법", "gubun": "서비스구분",
+        "maxclassnm": "대분류명", "svcurl": "바로가기URL",
+    }
+    dates = {"rcptbgndt": "접수시작일시", "rcptenddt": "접수종료일시",
+             "svcopnenddt": "서비스개시종료일시"}
+    for row in rows:
+        item = by_id.get(row["서비스ID"])
+        if not item or any(item[k] != row[label] for k, label in fields.items()):
+            raise ValueError("서울시 CSV와 JSON 서비스 정보 불일치")
+        if any(item[k] != millis(time(row[label])) for k, label in dates.items()):
+            raise ValueError("서울시 CSV와 JSON 일정 불일치")
+    print(f"Seoul: sheet, CSV and JSON agree on {len(rows)} services", flush=True)
+
+
+def extract(content, stamp, now, prior_count=0, *, query=None):
     rows = parse_file(content, "csv")
-    if not rows or len(rows) < prior_count * 0.8 or not set(FIELDS) <= rows[0].keys():
+    if not rows or not set(FIELDS) <= rows[0].keys():
         raise ValueError("서울시 자료 누락 또는 양식 변경")
     seen, selected = set(), []
     for raw in rows:
@@ -88,6 +126,9 @@ def extract(content, stamp, now, prior_count=0):
         ):
             continue
         selected.append(row)
+    if len(rows) * 5 < prior_count * 4:
+        print(f"Seoul: checking decrease from {prior_count} to {len(rows)}", flush=True)
+        verify_drop(rows, query)
     return dict(
         source=PAGE,
         license=LICENSE,
@@ -102,22 +143,20 @@ def collect(target, prior_count=0):
     now = datetime.now(KST)
     page = request(PAGE).content.decode("utf-8")
     stamp = source_day(page, now.date())
-    response = request(
-        CSV,
-        data={
-            "srvType": "S",
-            "infId": "OA-20497",
-            "serviceKind": "1",
-            "pageNo": "1",
-            "ssUserId": "SAMPLE_VIEW",
-            "strWhere": "",
-            "strOrderby": "RCPTBGNDT DESC",
-            "gridTotalCnt": "",
-            "filterCol": "필터선택",
-            "txtFilter": "",
-        },
-    )
-    result = extract(response.content, stamp, now, prior_count)
+    query = {
+        "srvType": "S",
+        "infId": "OA-20497",
+        "serviceKind": "1",
+        "pageNo": "1",
+        "ssUserId": "SAMPLE_VIEW",
+        "strWhere": "",
+        "strOrderby": "RCPTBGNDT DESC",
+        "gridTotalCnt": "",
+        "filterCol": "필터선택",
+        "txtFilter": "",
+    }
+    response = request(CSV, data=query)
+    result = extract(response.content, stamp, now, prior_count, query=query)
     target.parent.mkdir(parents=True, exist_ok=True)
     atomic(target, json.dumps(result, ensure_ascii=False, indent=2).encode())
     return result["total"]
