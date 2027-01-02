@@ -6,12 +6,12 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from datetime import datetime
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from collector.normalize import normalize
 from collector.publish import check_export
-from collector.schedule import KST
-from collector.seoul import FIELDS, LINK, extract, source_day
+from collector.schedule import KST, millis
+from collector.seoul import FIELDS, LINK, extract, source_day, time
 from collector.sources import api_dataset
 
 
@@ -101,6 +101,39 @@ class Coverage(unittest.TestCase):
             select(event, event)
         with self.assertRaises(ValueError):
             select(event, prior=100)
+
+        # A large official reduction requires independent count and row evidence.
+        row = dict(svcid=sid, svcstatnm="접수중", payatnm="무료", gubun="자체",
+                   maxclassnm="교육강좌", svcurl=LINK + sid,
+                   rcptbgndt=millis(time(event["접수시작일시"])),
+                   rcptenddt=millis(time(event["접수종료일시"])),
+                   svcopnenddt=millis(time(event["서비스개시종료일시"])))
+        stream = io.StringIO()
+        writer = csv.DictWriter(stream, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerow(event)
+        content = stream.getvalue().encode()
+
+        def crosscheck(items, count=1):
+            sheet = ('{result:"ok",page: {pageNo:1, pageCount: 1, totalCount: '
+                     + str(count) + ', listCount: 1},list:[]}')
+            alternative = {"DESCRIPTION": {"SVCID": "서비스ID"}, "DATA": items}
+            with patch("collector.seoul.request", side_effect=[
+                Mock(content=sheet.encode()), Mock(content=json.dumps(alternative).encode())
+            ]):
+                return extract(content, "2026-12-12", self.now, 100,
+                               query={"infId": "OA-20497"})
+
+        self.assertEqual(len(crosscheck([row])["rows"]), 1)
+        for items, count in [([row], 2), ([], 1), ([row, row], 1),
+                             ([dict(row, svcid="other")], 1),
+                             ([dict(row, payatnm="유료")], 1),
+                             ([dict(row, rcptenddt=0)], 1)]:
+            with self.assertRaises(ValueError):
+                crosscheck(items, count)
+        with patch("collector.seoul.request", side_effect=OSError("offline")):
+            with self.assertRaises(OSError):
+                extract(content, "2026-12-12", self.now, 100, query={"infId": "OA-20497"})
 
     def test_gov24_join_preserves_risks_and_conflicting_windows(self):
         base = dict(
