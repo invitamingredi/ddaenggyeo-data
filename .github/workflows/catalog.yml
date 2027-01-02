@@ -17,13 +17,14 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 55
-    permissions:
+    permissions: &read_only
       contents: read
       pages: read
-    outputs:
+    outputs: &collection_outputs
+      retry: ${{ steps.collect.outputs.retry }}
       publish: ${{ steps.upload.outcome }}
       release_id: ${{ steps.collect.outputs.release_id }}
-    steps:
+    steps: &collection_steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -46,15 +47,46 @@ jobs:
           TOSS_V4: '1'
           CATALOG_SOURCES: welfare,scholar,suwon,gov24
           DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
-        run: python -m collector.publish
+        run: |
+          python -m collector.publish || {
+            status=$?
+            if [ "$status" != 75 ] || [ "$GITHUB_JOB" = collect_final ]; then
+              exit "$status"
+            fi
+            echo "::warning::Connection failed after four attempts. Retrying on a fresh runner."
+            echo "retry=true" >> "$GITHUB_OUTPUT"
+          }
       - id: upload
         uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
-        if: steps.collect.outputs.changed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.republish)
+        if: >-
+          steps.collect.outputs.retry != 'true' &&
+          steps.collect.outputs.release_id != '' &&
+          (steps.collect.outputs.changed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.republish))
         with:
           path: data-build
-  deploy:
-    if: needs.collect.result == 'success' && needs.collect.outputs.publish == 'success'
+  collect_retry:
     needs: collect
+    if: needs.collect.outputs.retry == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions: *read_only
+    outputs: *collection_outputs
+    steps: *collection_steps
+  collect_final:
+    needs: collect_retry
+    if: needs.collect_retry.outputs.retry == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions: *read_only
+    outputs: *collection_outputs
+    steps: *collection_steps
+  deploy:
+    needs: [collect, collect_retry, collect_final]
+    if: >-
+      !cancelled() && !failure() &&
+      (needs.collect.outputs.publish == 'success' ||
+       needs.collect_retry.outputs.publish == 'success' ||
+       needs.collect_final.outputs.publish == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -73,7 +105,7 @@ jobs:
       - name: Verify all published catalogues
         env:
           SITE_URL: ${{ steps.deployment.outputs.page_url }}
-          EXPECTED_RELEASE: ${{ needs.collect.outputs.release_id }}
+          EXPECTED_RELEASE: ${{ needs.collect_final.outputs.release_id || needs.collect_retry.outputs.release_id || needs.collect.outputs.release_id }}
         timeout-minutes: 13
         run: |
           for round in {1..12}; do
